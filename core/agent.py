@@ -1,11 +1,12 @@
 
 from core.planner import create_plan
 from core.state import ConversationState
+import re
 
 
 class Agent:
 
-    def __init__(self,executor,llm,registry,max_tool_calls=5):
+    def __init__(self, executor, llm, registry, max_tool_calls=5):
 
         self.executor = executor
         self.llm = llm
@@ -20,19 +21,110 @@ class Agent:
 
         resolved = {}
 
+        def get_nested_value(result, path):
+
+            value = result
+
+            for key in path.split("."):
+
+                if not isinstance(value, dict) or key not in value:
+                    raise ValueError(
+                        f"Result does not contain: {path}"
+                    )
+
+                value = value[key]
+
+            return value
+
+
         for key, value in arguments.items():
 
-            if (
-                isinstance(value, str)
-                and value.startswith("{{")
-                and value.endswith("}}")
-            ):
+            if not isinstance(value, str):
+                resolved[key] = value
+                continue
 
-                result_key = value[2:-2]
+            step_index = None
+            result_path = None
 
+            # Standard format: {{step_0.word_count}}
+            match = re.fullmatch(
+                r"\{\{step_(\d+)(?:\.([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*))?\}\}",
+                value
+            )
+
+            if match:
+                step_index = int(match.group(1))
+                result_path = match.group(2)
+
+            # Compatibility: $[0].word_count
+            if not match:
+                match = re.fullmatch(
+                    r"\$\[(\d+)\]\.([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)",
+                    value
+                )
+
+                if match:
+                    step_index = int(match.group(1))
+                    result_path = match.group(2)
+
+            # Compatibility: {{steps[0].output.word_count}}
+            if not match:
+                match = re.fullmatch(
+                    r"\{\{steps\[(\d+)\]\.output\.([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\}\}",
+                    value
+                )
+
+                if match:
+                    step_index = int(match.group(1))
+                    result_path = match.group(2)
+
+            # Compatibility: $result_of_step_0.word_count
+            if not match:
+                match = re.fullmatch(
+                    r"\$result_of_step_(\d+)\.([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)",
+                    value
+                )
+
+                if match:
+                    step_index = int(match.group(1))
+                    result_path = match.group(2)
+
+            # Compatibility: <word_count_from_step_1>
+            # This older format uses one-based step numbers.
+            if not match:
+                match = re.fullmatch(
+                    r"<([a-zA-Z_]\w*)_from_step_(\d+)>",
+                    value
+                )
+
+                if match:
+                    result_path = match.group(1)
+                    step_index = int(match.group(2)) - 1
+
+            # Resolve indexed references
+            if step_index is not None:
+
+                if step_index < 0 or step_index >= len(tool_results):
+                    raise ValueError(
+                        f"Tool result at index {step_index} does not exist"
+                    )
+
+                result = tool_results[step_index]["result"]
+
+                if result_path:
+                    resolved[key] = get_nested_value(
+                        result,
+                        result_path
+                    )
+                else:
+                    resolved[key] = result
+
+            # Compatibility: {{word_count}}
+            elif value.startswith("{{") and value.endswith("}}"):
+
+                result_key = value[2:-2].strip()
                 found = False
 
-                # Search previous tool results
                 for item in reversed(tool_results):
 
                     result = item["result"]
@@ -40,7 +132,6 @@ class Agent:
                     if isinstance(result, dict) and result_key in result:
 
                         resolved[key] = result[result_key]
-
                         found = True
                         break
 
@@ -50,7 +141,6 @@ class Agent:
                     )
 
             else:
-
                 resolved[key] = value
 
         return resolved
@@ -61,7 +151,6 @@ class Agent:
     # --------------------------------
     def run(self, user_request, user_role="PUBLIC"):
 
-        # 1. Create conversation state
         state = ConversationState(
             user_request=user_request
         )
@@ -75,7 +164,7 @@ class Agent:
 
         try:
 
-            # 2. Generate plan
+            # 1. Generate plan
             plan = create_plan(
                 user_request,
                 self.llm,
@@ -92,29 +181,31 @@ class Agent:
 
                 return state
 
-
             tool_call_count = 0
 
-
-            # 3. Execute planned steps
+            # 2. Execute planned steps
             for step in plan:
 
-                if tool_call_count >= self.max_tool_calls:
-
-                    raise RuntimeError(
-                        "Maximum tool execution limit reached"
-                    )
                 # ==================================
-                # CASE 1: PARALLEL TOOL EXECUTION
+                # CASE 1: PARALLEL EXECUTION
                 # ==================================
-
                 if "parallel" in step:
 
                     parallel_calls = step["parallel"]
 
+                    if not isinstance(parallel_calls, list) or not parallel_calls:
+                        raise ValueError(
+                            "Parallel group must contain at least one tool call."
+                        )
+
+                    # Check the complete group before starting it
+                    if tool_call_count + len(parallel_calls) > self.max_tool_calls:
+                        raise RuntimeError(
+                            "Maximum tool execution limit reached"
+                        )
+
                     resolved_calls = []
 
-                    # Resolve arguments for each parallel tool
                     for call in parallel_calls:
 
                         resolved_arguments = self.resolve_arguments(
@@ -122,26 +213,27 @@ class Agent:
                             state.tool_results
                         )
 
-                        tool_call_count += 1
-
                         resolved_calls.append({
                             "tool": call["tool"],
                             "arguments": resolved_arguments
                         })
 
+                    # Count calls before execution
+                    tool_call_count += len(resolved_calls)
 
-                    # Execute tools simultaneously
+                    # Execute independent tools in parallel
                     results = self.executor.execute_parallel(
                         resolved_calls,
                         user_role=user_role
                     )
 
+                    if len(results) != len(resolved_calls):
+                        raise RuntimeError(
+                            "Parallel executor returned an unexpected number of results."
+                        )
 
-                    # Store parallel results
-                    for call, result in zip(
-                        resolved_calls,
-                        results
-                    ):
+                    # Store results in input order
+                    for call, result in zip(resolved_calls, results):
 
                         state.add_tool_result(
                             call["tool"],
@@ -150,24 +242,26 @@ class Agent:
 
                         state.move_to_next_step()
 
-
                 # ==================================
-                # CASE 2: SEQUENTIAL TOOL EXECUTION
+                # CASE 2: SEQUENTIAL EXECUTION
                 # ==================================
-
                 else:
 
-                    tool_name = step["tool"]
+                    if tool_call_count >= self.max_tool_calls:
+                        raise RuntimeError(
+                            "Maximum tool execution limit reached"
+                        )
 
+                    tool_name = step["tool"]
                     arguments = step["arguments"]
 
-
-                    # Resolve placeholders from previous results
+                    # Resolve previous tool results
                     resolved_arguments = self.resolve_arguments(
                         arguments,
                         state.tool_results
                     )
 
+                    tool_call_count += 1
 
                     # Execute tool
                     result = self.executor.execute(
@@ -176,21 +270,15 @@ class Agent:
                         user_role=user_role
                     )
 
-                    tool_call_count += 1
-
-
                     # Store result
                     state.add_tool_result(
                         tool_name,
                         result
                     )
 
-
-                    # Move to next step
                     state.move_to_next_step()
 
-
-            # 4. Generate final response
+            # 3. Generate final response
             state.set_final_answer(
                 f"Task completed. Results: {state.tool_results}"
             )
@@ -199,7 +287,6 @@ class Agent:
                 "assistant",
                 state.final_answer
             )
-
 
         except PermissionError as error:
 
@@ -215,6 +302,5 @@ class Agent:
 
             state.update_status("FAILED")
             state.final_answer = f"Execution failed: {error}"
-
 
         return state
